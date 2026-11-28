@@ -31,6 +31,8 @@ Excel は空のセルを空欄のまま残し、日付・％・通貨などは�
 
 ■ ローカルLLM（LM Studio など）を使うとき（任意）
   .\rag.exe ask "琵琶湖の面積は？" --llm http://localhost:1234/v1
+  ※ 送り先は、この PC の中（localhost）だけにしています。ほかのサーバーに送るには --allow-remote-llm が必要です
+    （社内資料が PC の外に出るため、許可されている場合だけ使ってください）。
   .\rag.exe eval testset.json --llm http://localhost:1234/v1 --csv 結果.csv
   ※ eval は --llm を付けなければ検索の当たり率だけを測ります
 

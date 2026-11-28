@@ -1,5 +1,5 @@
 // RAG プロンプトビルダー（デスクトップ版）
-// 同じフォルダの rag.exe を「rag serve --port 0」で起動し、表示された http://127.0.0.1:ポート/ をウィンドウで開くだけの薄い殻。
+// 同じフォルダの rag.exe を「rag serve --port 39871 --port-auto」で起動し、表示された http://127.0.0.1:ポート/ をウィンドウで開くだけの薄い殻。
 // 検索・ベクトル化（ネイティブ版エンジン）・画面はすべて rag.exe 側にある。外部とは通信しない。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -64,7 +64,9 @@ fn start_backend() -> Result<(Child, String), String> {
         return Err(format!("{} が見つかりません。配布フォルダの中身をすべて同じ場所に置いてください。", rag.display()));
     }
     let mut cmd = Command::new(&rag);
-    cmd.args(["serve", "--port", "0", "--print-url"])
+    // 毎回同じポートで開く（ポートが変わると画面の保存場所が変わり、設定や保存した資料が毎回消えたように見えるため）。
+    // 使われていたら rag.exe が続きの番号を試す（--port-auto）
+    cmd.args(["serve", "--port", "39871", "--port-auto", "--print-url"])
         .current_dir(&dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

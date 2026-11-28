@@ -204,10 +204,11 @@
   (() => {
     const off = BrowserEmbed.offline, el = document.getElementById('modeBar');
     const link = BrowserEmbed.canGoOnline ? ` <a href="${BrowserEmbed.switchUrl(!off)}">${off ? 'オンラインに切り替え' : 'オフラインに切り替え'}</a>` : '';
-    if (window.RAG_APP) { el.innerHTML = `<span class="mode-badge off">アプリ版</span> 外部とは通信しません。ベクトル化はこのPCの${window.RAG_APP.engine === 'native' ? 'ネイティブエンジン（高速）' : 'エンジン'}で行います。`; return; }
+    if (window.RAG_APP) { el.innerHTML = `<span class="mode-badge off">アプリ版</span> 資料はこのPCの外に出ません。ベクトル化はこのPCの${window.RAG_APP.engine === 'native' ? 'ネイティブエンジン（高速）' : 'エンジン'}で行います。`; return; }
     el.innerHTML = off
-      ? `<span class="mode-badge off">オフライン</span> 外部とは一切通信しません。埋め込みモデルは「モデルフォルダを追加…」で取り込みます。${link}`
+      ? `<span class="mode-badge off">オフライン</span> モデルの取得などで外部と通信しません。埋め込みモデルは「モデルフォルダを追加…」で取り込みます。${link}`
       : `<span class="mode-badge on">オンライン</span> 埋め込みモデルを HuggingFace から取得できます（初回のみ。資料はこのPCの外に出ません）。${link}`;
+    el.insertAdjacentHTML('beforeend', ' <span class="muted">（LM Studio などの接続先に、この PC の外のアドレスを入れたときは、資料を送る前に確認します）</span>');
   })();
 
   /* ---------- プロンプト（基本・追加） ---------- */
@@ -378,6 +379,7 @@
     const p = promptFor(s);
     const t0 = performance.now();
     try {
+      Core.confirmSend(base());   // 送り先がこの PC の外なら、送る前に確かめる
       const r = await fetch(base() + '/chat/completions', {
         method: 'POST', signal: abort.signal, headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model: cfg.model, temperature: +cfg.temp, max_tokens: +cfg.maxTok, stream: false,
@@ -443,7 +445,7 @@
   }));
   $('csvBtn').addEventListener('click', () => {
     const rows = resultRows(); const head = Object.keys(rows[0]);
-    const q = v => '"' + String(v).replace(/"/g, '""') + '"';
+    const q = Core.csvCell;   // = + - @ で始まる値は数式にならないようにする
     const csv = '﻿' + [`# model=${cfg.model} mode=${cfg.mode} search=${cfg.searchMode}${cfg.searchMode === 'hybrid' ? ' emb=' + cfg.embModel + (cfg.embModel.startsWith('web:') && BrowserEmbed.lastRun ? ' (' + BrowserEmbed.lastRun + ')' : '') : ''} topk=${cfg.topk} chunk=${cfg.chunk} overlap=${cfg.overlap} temp=${cfg.temp} maxTok=${cfg.maxTok} prompt_base=${rulesState().base} prompt_extra=${rulesState().extra}`,
       ...(cfg.mode === 'rag' ? [`# 基本プロンプト: ${promptRules.base.trim().replace(/\r?\n/g, ' / ')}`, `# 追加プロンプト: ${promptRules.extra.trim().replace(/\r?\n/g, ' / ') || '（なし）'}`] : []),
       head.join(','), ...rows.map(r => head.map(h => q(r[h])).join(','))].join('\r\n');

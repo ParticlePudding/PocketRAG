@@ -20,7 +20,7 @@ src/testset-tech.json     評価用テストセット（架空のセンサ基板
 src/offline/              オフライン配布版に同梱する説明書とモデル取得スクリプト（PowerShell）
 cli/src/main.js           CLI（Bun）。index / search / prompt / ask / eval / models / rules / serve / app
 cli/src/embed.js          CLI のベクトル化（ネイティブ版 onnxruntime-node。無ければ WASM 版に自動で切替）
-desktop/src-tauri/        デスクトップ版（Tauri 2）。同じフォルダの rag.exe を「serve --port 0 --print-url」で起動してウィンドウで開くだけ
+desktop/src-tauri/        デスクトップ版（Tauri 2）。同じフォルダの rag.exe を「serve --port 39871 --port-auto --print-url」で起動してウィンドウで開くだけ
 scripts/build.py          すべてのビルド（site / offline / cli-windows / cli-linux / desktop）
 scripts/patch_tjs.py      CLI 用に Transformers.js の minify 済みコードへ手当て（下の「落とし穴」参照）
 tests/                    ダミーモデル・速度比較用モデルの生成、技術文書の資料とテストセットの生成（make_tech_samples.py / make_tech_testset.py）、
@@ -73,6 +73,8 @@ Windows で Python を使うときは `PYTHONUTF8=1` を付ける（日本語の
   - プーリング：`1_Pooling/config.json` があれば従う。無ければ名前に bge を含むと cls、それ以外は mean。
   - 量子化形式：CPU/WASM は q8 優先、WebGPU は fp16 優先（無ければ順に代替）。
 - プロンプト：基本プロンプト（`Core.DEFAULT_BASE`）＋追加プロンプト（`Core.DEFAULT_EXTRA`：漏れなく答える・日付/数値/区分を含める）。
+  資料は `<資料 番号="N" 出典=… 見出し=…>` 〜 `</資料>` で囲み、本文の行頭の `#`・`[n]` と `<資料` を全角にする（資料の中の命令文・偽の出典を無害にする）。
+  質問は資料の前と後ろの両方に置く。指示のような文を含む資料には `注意=` を付け、画面と CLI で警告する（Core.looksLikeInstruction）。保存された旧既定の基本プロンプトは新しい既定に置き換える（OLD_BASES）。
   利用者が編集でき、localStorage `rag-prompt-rules` に保存（同じ origin の2画面で共有）。CLI は `--base-file/--extra-file/--no-extra`。
 - 精度テストの自動判定（Core.autoJudge / retrievalScore。画面と CLI で共通）：`must`（OR の候補を AND）を NFKC・桁区切り除去して照合。
   数字だけの語は前後が数字でないときだけ一致。答えの最初の文が「判断できません」などなら不正解。資料にない質問は「判断できません」等で正解。
@@ -121,6 +123,20 @@ Windows で Python を使うときは `PYTHONUTF8=1` を付ける（日本語の
   評価者20人のテストセット（552問）で、検索で答えが根拠の資料から上位5件に入った割合：ruri 80% → 88%、EmbeddingGemma 2 は 93%。
   主な修正：品番・コードの重み、表記ゆれ、ハイブリッドを max に、かたまりに題名・版・日付・列名を残す、PDF の空欄・2段組み・上付き、PowerPoint の表とノート、
   千円表示、文字コード判定、rag eval の判定、使い方.txt の化け、モデルが無いときはキーワード検索で続ける、serve の呼び出し元の制限、知らないオプションの警告。
+- **2026-11-29：レビュアー20人の指摘のうち重要な8件を修正**（報告書とまとめは C:/dev/eval/reviews/。07 Excel・CSV は API の安全フィルターで止まり報告なし）
+  - 資料の中の命令文：gemma-4-e2b で「50,000円」と答えたのが 3/3 回 → 0/6 回（資料に引きずられた値は「食い違い」として示すようになった）。
+  - 細工ファイル：zip の展開量（1 項目 100MB・合計 300MB）、取り出す文字（5,000 万字）、Excel のセル数（3,000 万）・列 XFD・行 1,048,576、PDF 3,000 ページの上限。
+    閉じタグの無いタグで二乗の時間になる正規表現を tagBlocks（位置を進めながら探す）に置き換えた。細工ファイル 50 件余りが、どれも 2 秒以内に終わる。
+  - 外部送信：埋め込み・LLM の送り先が localhost 以外なら画面は確認（Core.confirmSend）、CLI は --allow-remote-llm が無ければ断る。送り先は必ず表示する。
+  - 資料の保存（IndexedDB）は file:// と公開版では既定でオフ（ほかの HTML から読めるため）。デスクトップ版・localhost はオン。
+  - デスクトップ版は毎回ポート 39871 で開く（--port-auto で使用中なら +1〜+9）。ポートが変わると保存した設定・資料が消えたように見えていた。
+  - 採点：単位付きの語は前後に数字が続かない所だけ（5V≠15V）、否定（ではない・不可）は不一致、符号付きの must は符号も一致、3桁未満の整数は小数の整数部と一致しない、
+    品番の数字（SN-200 の 200）は数えない、must の平らな書き方も受け付ける、閉じていない think を除く、CSV の = + - @ の先頭に ' を付ける。
+  - 文字コード：Shift_JIS と EUC-JP を「規則どおりに読めるか」で先に判定（半角カナの Shift_JIS が化けていた）。ISO-2022-JP、BOM 無し UTF-16 にも対応。
+  - 版・日付：短い行だけを見る、引用（「Rev.1.3 に改訂」）を除く、改訂履歴は最新、「2024年4月発行」「発行：」も読む。基本プロンプトに「ファイル更新の日付だけで判断しない」。
+  - 資料フォルダの中の rag のインデックス（.json）は資料として読まない。同梱の rag.config.json から llm と model を外した。
+  - 精度テスト（ruri・gemma-4-e2b）：技術文書 48→51/57、Wikipedia 34→33/34（Q4 は答えの最初の文で「明確な記述はありません」とためらったため。LLM のぶれ）。
+    評価者20人の検索ベンチ（ruri・ハイブリッド、今のテストセット 470 問で直す前のコードと比較）：R@1 51→53%、R@5 86→87%、MRR 0.668→0.676。
 - **未確認**：実在のデータシート（フォントや表の形がさまざまな PDF）での読み取り品質。
 
 ## 次にやること

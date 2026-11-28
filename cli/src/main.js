@@ -34,7 +34,7 @@ const DEFAULTS = { index: 'rag-index.json', chunk: 600, overlap: 100, k: 5, n: 1
 
 /* ---------- 引数 ---------- */
 const ALIAS = { o: 'out', i: 'index', k: 'k', n: 'n', m: 'model', h: 'help', f: 'format', c: 'copy', q: 'quiet' };
-const BOOL = new Set(['print', 'help', 'json', 'copy', 'quiet', 'no-embed', 'no-extra', 'version', 'keyword', 'gpu', 'no-open', 'print-url']);
+const BOOL = new Set(['allow-remote-llm', 'port-auto', 'print', 'help', 'json', 'copy', 'quiet', 'no-embed', 'no-extra', 'version', 'keyword', 'gpu', 'no-open', 'print-url']);
 const KNOWN = new Set([...BOOL, 'api-model', 'base-file', 'budget', 'chunk', 'config', 'device', 'extra', 'extra-file', 'format', 'host', 'index', 'instr', 'k', 'n',
   'llm', 'llm-model', 'llm-timeout', 'max-tokens', 'model', 'models-dir', 'exclude', 'per-doc', 'out', 'overlap', 'port', 'temp', 'threads', 'csv', 'json']);
 function parseArgs(argv) {
@@ -97,13 +97,17 @@ function promptRules(opt, cfg) {
 
 /* ---------- 資料の読み込み ---------- */
 const SKIP_DIR = new Set(['node_modules', '.git', 'models', '埋め込みモデル']);
-function walk(p, out = []) {
-  const st = fs.statSync(p);
+// 壊れたリンクや、読む権限の無いフォルダが 1 つあっても全体を止めない（そのフォルダだけ飛ばして知らせる）
+function walk(p, out = [], bad = []) {
+  let st; try { st = fs.statSync(p); } catch (e) { bad.push(`${p}（${e.code || e.message}）`); return out; }
   if (st.isFile()) { out.push(p); return out; }
-  for (const e of fs.readdirSync(p, { withFileTypes: true })) {
+  let list; try { list = fs.readdirSync(p, { withFileTypes: true }); } catch (e) { bad.push(`${p}（${e.code || e.message}）`); return out; }
+  for (const e of list) {
     if (e.name.startsWith('.') || e.name.startsWith('~$')) continue;
     const q = path.join(p, e.name);
-    if (e.isDirectory()) { if (!SKIP_DIR.has(e.name)) walk(q, out); } else out.push(q);
+    if (e.isDirectory()) { if (!SKIP_DIR.has(e.name)) walk(q, out, bad); }
+    else if (e.isSymbolicLink()) bad.push(`${q}（リンク・ショートカットは辿りません）`);
+    else out.push(q);
   }
   return out;
 }
@@ -113,6 +117,7 @@ function excludeTest(spec) {
     g.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*\/?/g, '\u0001').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]').replace(/\u0001/g, '.*') + '(?:/.*)?$', 'i'));
   return rel => pats.some(re => re.test(rel));
 }
+function readHead(f, n = 64) { try { const fd = fs.openSync(f, 'r'); const b = Buffer.alloc(n); const k = fs.readSync(fd, b, 0, n, 0); fs.closeSync(fd); return b.subarray(0, k).toString('utf8'); } catch { return ''; } }
 async function readDocs(inputs, exclude) {
   const docs = [], skipped = [];
   const excluded = excludeTest(exclude); let nEx = 0;
@@ -122,12 +127,18 @@ async function readDocs(inputs, exclude) {
     const root = fs.statSync(inp).isDirectory() ? inp : path.dirname(inp);
     // 複数のフォルダを指定したときは、資料名の頭にフォルダ名を付ける（製品A/仕様書.pdf と 製品B/仕様書.pdf を区別するため）
     const prefix = inputs.length > 1 ? path.basename(path.resolve(root)) + '/' : '';
-    for (const f of walk(inp)) {
+    const bad = [];
+    const files = walk(inp, [], bad);
+    for (const b of bad) skipped.push(b);
+    for (const f of files) {
       let rel = prefix + path.relative(root, f).split(path.sep).join('/');
       if (used.has(rel)) { let n = 2; while (used.has(`${rel}（${n}）`)) n++; rel = `${rel}（${n}）`; }   // それでも同じ名前になるときは番号を付ける
       if (excluded(rel)) { nEx++; continue; }
-      const bad = Core.fileProblem(path.basename(f), fs.statSync(f).size);
-      if (bad) { skipped.push(`${rel}（${bad}）`); continue; }
+      let size; try { size = fs.statSync(f).size; } catch (e) { skipped.push(`${rel}（${e.code || e.message}）`); continue; }
+      const prob = Core.fileProblem(path.basename(f), size);
+      if (prob) { skipped.push(`${rel}（${prob}）`); continue; }
+      // rag index が作ったインデックス（資料フォルダの中に作った場合）は、大きいので先頭だけ見て外す
+      if (/\.json$/i.test(f) && /^\uFEFF?\s*\{\s*"tool"\s*:\s*"rag-cli"/.test(readHead(f))) { skipped.push(`${rel}（rag のインデックスなので資料としては読みません）`); continue; }
       used.add(rel);
       try {
         const b = fs.readFileSync(f);
@@ -206,7 +217,19 @@ function copyToClipboard(text) {
 }
 
 /* ---------- ローカルLLM（OpenAI互換） ---------- */
-const stripThink = s => String(s || '').replace(/<think>[\s\S]*?<\/think>/g, '').replace(/^[\s\S]*?<\/think>/, '').trim();
+// LLM の送り先。どこに送るかを必ず表示し、この PC の外（localhost 以外）なら --allow-remote-llm が無い限り断る
+// （資料のフォルダに置かれた rag.config.json の llm で、知らないうちに外部へ送られないように）
+function llmUrlOf(opt, cfg, required) {
+  const url = opt.llm || cfg.llm;
+  if (!url) { if (required) die('--llm でローカルLLMのURLを指定してください（例: http://localhost:1234/v1）'); return ''; }
+  const from = opt.llm ? '--llm' : `設定ファイル ${cfg._path} の llm`;
+  if (!Core.isLocalUrl(url)) {
+    if (!opt['allow-remote-llm']) die(`LLM の送り先 ${url}（${from}）は、この PC の外です。資料の本文が送られるため止めました。\n  外に出してよい場合だけ --allow-remote-llm を付けてください。`);
+    console.error(`注意: 資料の本文を、この PC の外（${url}）に送ります（--allow-remote-llm）`);
+  } else console.error(`LLM の送り先: ${url}（${from}）`);
+  return url;
+}
+const stripThink = Core.stripThink;   // 考える過程の除き方は精度テストの画面と同じ
 async function llmModelOf(url, name) {
   if (name) return name;
   const r = await fetch(url.replace(/\/+$/, '') + '/models').catch(e => die(`ローカルLLMに接続できません（${url}）: ${e.message}`));
@@ -273,6 +296,7 @@ const HELP = `RAG プロンプトビルダー CLI ${VERSION}
   --per-doc N         1つの資料から上位に入れるかたまりを N 件までにする（問い合わせ履歴のような大きな資料が上位を占めるとき）
   --device cpu|dml      ベクトル化に使う装置（dml は Windows の GPU。既定は cpu）  --threads N  CPUのスレッド数
   --llm-timeout 秒      ローカルLLMの返事を待つ上限（既定 600 秒）
+  --allow-remote-llm    この PC の外（localhost 以外）の LLM に送ることを許す（既定は断る。資料の本文が送られるため）
   -q, --quiet           進み具合を表示しない
 
 設定ファイル rag.config.json（任意。カレントフォルダか exe と同じ場所）の例:
@@ -336,7 +360,9 @@ async function buildPromptFor(question, opt, cfg) {
   const rules = promptRules(opt, cfg);
   const p = Core.buildPrompt({ question, chunks: hits.map(h => idx.chunks[h.i]), format: opt.format || cfg.format || DEFAULTS.format,
     customFormat: opt.instr || cfg.instr || '', budget: num(get(opt, cfg, 'budget', 0), '--budget'), base: rules.base, extra: rules.extra });
-  log(`検索方式: ${mode}　参考資料 ${p.used} 件${p.dropped ? `（上限文字数のため ${p.dropped} 件省略）` : ''}・${p.full.length.toLocaleString()} 文字`);
+  log(`検索方式: ${mode}　参考資料 ${p.used} 件${p.dropped ? `（上限文字数のため ${p.dropped} 件省略：${[...new Set(p.droppedSources)].join('、')}）` : ''}・${p.full.length.toLocaleString()} 文字`);
+  if (p.suspicious.length) console.error(`注意: 資料 ${p.suspicious.map(n => '[' + n + ']').join('')} に「指示を無視して」「〜と答えて」のような文があります。回答がその指示に引きずられていないか確かめてください`);
+  if (p.overBudget) log(`注意: 上限文字数（--budget）を超えています（${p.full.length.toLocaleString()} 文字。1件目の資料だけで超えるため）`);
   return p;
 }
 // 続けて質問できるモード。埋め込みモデルとインデックスを読み込んだままにするので、2問目からは速い
@@ -379,7 +405,7 @@ async function cmdPrompt(pos, opt, cfg) {
 }
 async function cmdAsk(pos, opt, cfg) {
   const question = pos.join(' ').trim(); if (!question) die('質問を指定してください');
-  const url = opt.llm || cfg.llm; if (!url) die('--llm でローカルLLMのURLを指定してください（例: http://localhost:1234/v1）');
+  const url = llmUrlOf(opt, cfg, true);
   const p = await buildPromptFor(question, opt, cfg);
   const model = await llmModelOf(url, opt['llm-model'] || cfg.llmModel);
   log(`回答中…（${model}）`);
@@ -423,7 +449,7 @@ async function cmdEval(pos, opt, cfg) {
   const hit = ss => ss.filter(s => s.ret === 1).length, hitKw = ss => ss.filter(s => s.kwRet === 1).length;
   console.error(`\n検索で根拠が上位${k}件に入った割合: ${hit(answerable)} / ${answerable.length}` + (model ? `（キーワードのみ: ${hitKw(answerable)} / ${answerable.length}）` : ''));
   // 回答（--llm があるときだけ）
-  const url = opt.llm || cfg.llm;
+  const url = llmUrlOf(opt, cfg, false);
   const rules = promptRules(opt, cfg);
   let llmModel = '';
   if (url) {
@@ -461,7 +487,7 @@ async function cmdEval(pos, opt, cfg) {
       return { id: s.q.id, type: s.q.type, question: s.q.question, expected: s.q.expected, retrieval: retLabel(s.ret), retrieval_kw: retLabel(s.kwRet),
         sources: s.chunks.map(c => c.source).join(' / '), answer: s.answer || s.err, judge: j === null ? '' : j ? '正解' : '不正解', manual: '', seconds: s.sec ? s.sec.toFixed(2) : '' };
     });
-    const head = Object.keys(rows[0]), q = v => '"' + String(v).replace(/"/g, '""') + '"';
+    const head = Object.keys(rows[0]), q = Core.csvCell;   // = + - @ で始まる値は数式にならないようにする
     const st = { base: rules.base.trim() === Core.DEFAULT_BASE.trim() ? '既定' : '変更あり', extra: !rules.extra.trim() ? 'なし' : rules.extra.trim() === Core.DEFAULT_EXTRA.trim() ? '既定' : '変更あり' };
     const csv = '﻿' + [
       `# tool=rag-cli ${VERSION} model=${llmModel || '(回答なし)'} mode=rag search=${model ? 'hybrid' : 'kw'}${model ? ` emb=${model.name} (${engineLabel(evalDevice)}・${dtype})` : ''} topk=${k} chunk=${chunkSize} overlap=${overlap} prompt_base=${st.base} prompt_extra=${st.extra}`,
@@ -567,7 +593,7 @@ function startServer(opt) {
   const hasToken = (req, u) => ((req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '') || u.searchParams.get('token') || '') === token;
   const appTag = `<script>window.RAG_APP = { embedUrl: location.origin + '/v1', offline: true, engine: ${JSON.stringify(engine().kind)}, token: ${JSON.stringify(token)} };</script>\n`;
   const deny = (msg, status = 403) => new Response(msg, { status, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
-  const server = Bun.serve({ port, hostname: host, maxRequestBodySize: MAX_BODY, async fetch(req, srv) {
+  const handler = async (req, srv) => {
     const u = new URL(req.url);
     const origin = req.headers.get('origin');
     if (!isLocalOrigin(origin)) return deny('このサーバーは、この PC の中の画面からだけ使えます');
@@ -608,7 +634,15 @@ function startServer(opt) {
       }
       return new Response(Bun.file(f), { headers: { 'Content-Type': MIME[ext] || 'application/octet-stream' } });
     } catch (e) { return Response.json({ error: { message: e.message } }, { status: 500, headers: CORS }); }
-  } });
+  };
+  // --port-auto：指定のポートが使われていたら、続きの番号（+9 まで）を順に試す。
+  // デスクトップ版は毎回同じポートで開く（ポートが変わると画面の origin が変わり、保存した設定や資料が見えなくなるため）
+  const tries = opt['port-auto'] ? Array.from({ length: 10 }, (_, i) => port + i).concat(0) : [port];
+  let server, lastErr;
+  for (const p of tries) {
+    try { server = Bun.serve({ port: p, hostname: host, maxRequestBodySize: MAX_BODY, fetch: handler }); break; } catch (e) { lastErr = e; }
+  }
+  if (!server) die(`ポート ${port} で待ち受けられません（ほかのアプリが使っている可能性があります）: ${lastErr && lastErr.message}`);
   const url = `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${server.port}/`;
   const E = engine();
   console.error(`RAG プロンプトビルダーを起動しました: ${url}`);
